@@ -2,7 +2,6 @@ import { Joystick } from "./joystick.js";
 import { BleProvisioner } from "./ble-provision.js";
 import { WsControl } from "./ws-control.js";
 import { axesToCmdVel } from "./protocol.js";
-import { loadWifi, saveWifi } from "./storage.js";
 
 const els = {
   panel: document.getElementById("connect-panel"),
@@ -111,10 +110,6 @@ async function applyEspIpAndConnect(ip, msg) {
   state.gotIpAfterBle = true;
   state.ip = ip;
   els.manualIp.value = ip;
-  const ssid = els.wifiSsid.value.trim();
-  if (ssid) {
-    saveWifi(ssid, els.wifiPassword.value);
-  }
   setPill(els.statusBle, "BLE: 已取得 IP", "ok");
   setPill(els.statusIp, `IP: ${ip}`, "ok");
   els.wifiMsg.textContent = msg || `已填入 IP ${ip}，正在連 WebSocket…`;
@@ -123,6 +118,22 @@ async function applyEspIpAndConnect(ip, msg) {
     await ws.connect(ip);
   } catch (err) {
     els.wifiMsg.textContent = err instanceof Error ? err.message : String(err);
+  }
+}
+
+/**
+ * Drop stale session IP / WS retries so the user can provision again.
+ * @param {string} [wifiMsg]
+ */
+function resetProvisioningUi(wifiMsg) {
+  state.gotIpAfterBle = false;
+  state.ip = "";
+  els.manualIp.value = "";
+  setPill(els.statusIp, "—", "");
+  ws.cancelSessionReconnect(wifiMsg || "裝置需重新配網，請輸入 WiFi 後送出");
+  setLinkedUi(false);
+  if (wifiMsg) {
+    els.wifiMsg.textContent = wifiMsg;
   }
 }
 
@@ -138,6 +149,9 @@ ble.setHandlers({
       return;
     }
     if (status.state === "pairing") {
+      setPill(els.statusBle, "BLE: 配網模式", "warn");
+      resetProvisioningUi("裝置在配網模式，請輸入 SSID/密碼後按「送出 WiFi 密碼」");
+      els.bleMsg.textContent = "已連線；尚未拿到 IP，請確認 WiFi 後送出";
       return;
     }
     setPill(els.statusBle, "BLE: 配網失敗", "bad");
@@ -214,34 +228,20 @@ els.btnBleConnect.addEventListener("click", async () => {
     els.bleMsg.textContent = `已連線 ${name}，等待 ESP 推送 IP…`;
     els.wifiMsg.textContent = "輪詢 STATUS（Notify / Read）…";
 
-    let ready = await ble.waitForReadyIp(4000, 300);
+    const ready = await ble.waitForReadyIp(4000, 300);
     if (ready?.ip) {
       await applyEspIpAndConnect(ready.ip, "已從藍牙取得 IP");
       els.bleMsg.textContent = `已連線 ${name}；IP ${ready.ip} 已填入並連線`;
       return;
     }
-
-    const ssid = els.wifiSsid.value.trim();
-    const password = els.wifiPassword.value;
-    if (!ssid) {
-      els.bleMsg.textContent = `已連線 ${name}；尚未拿到 IP，請填 WiFi 後送出`;
-      els.wifiMsg.textContent = "裝置可能還在配網模式，請輸入 SSID/密碼";
+    if (ready?.state === "fail") {
+      els.bleMsg.textContent = `已連線 ${name}；配網失敗，請確認 WiFi 後再送出`;
+      els.wifiMsg.textContent = ready.msg || "配網失敗，請確認 SSID/密碼後再送出";
       return;
     }
 
-    els.wifiMsg.textContent = "尚未拿到 IP，自動送出 WiFi…";
-    await ble.sendWifiConfig(ssid, password);
-    saveWifi(ssid, password);
-    setPill(els.statusBle, "BLE: 配網中", "warn");
-    els.bleMsg.textContent = `已連線 ${name}；已送 WiFi，等待 IP…`;
-
-    ready = await ble.waitForReadyIp(15000, 400);
-    if (ready?.ip) {
-      await applyEspIpAndConnect(ready.ip, "配網成功，已填入 IP");
-      els.bleMsg.textContent = `配網完成；IP ${ready.ip} 已填入並連線`;
-    } else {
-      els.wifiMsg.textContent = "逾時仍未取得 IP，請看串口或手動填 IP";
-    }
+    els.bleMsg.textContent = `已連線 ${name}；尚未拿到 IP，請確認 WiFi 後按「送出 WiFi 密碼」`;
+    els.wifiMsg.textContent = "裝置可能在配網模式，請自行輸入 SSID/密碼再送出";
   } catch (err) {
     setPill(els.statusBle, "BLE: 未連", "bad");
     els.bleMsg.textContent = err instanceof Error ? err.message : String(err);
@@ -263,12 +263,15 @@ els.btnWifiSend.addEventListener("click", async () => {
     const ssid = els.wifiSsid.value.trim();
     const password = els.wifiPassword.value;
     await ble.sendWifiConfig(ssid, password);
-    saveWifi(ssid, password);
     els.wifiMsg.textContent = "已送出，等待 ESP32 回報 IP…";
     setPill(els.statusBle, "BLE: 配網中", "warn");
-    const ready = await ble.waitForReadyIp(15000, 400);
+    const ready = await ble.waitForReadyIp(15000, 400, { stopOnPairing: false });
     if (ready?.ip) {
       await applyEspIpAndConnect(ready.ip, "配網成功，已填入 IP");
+    } else if (ready?.state === "fail") {
+      els.wifiMsg.textContent = ready.msg || "配網失敗，請確認 SSID/密碼後再送出";
+    } else {
+      els.wifiMsg.textContent = "逾時仍未取得 IP，請看串口或再送一次";
     }
   } catch (err) {
     els.wifiMsg.textContent = err instanceof Error ? err.message : String(err);
@@ -394,16 +397,6 @@ function setPill(el, detail, kind) {
   }
 }
 
-function prefillsWifiFromStorage() {
-  const wifi = loadWifi();
-  if (wifi.ssid) {
-    els.wifiSsid.value = wifi.ssid;
-  }
-  if (wifi.password) {
-    els.wifiPassword.value = wifi.password;
-  }
-}
-
 if (navigator.wakeLock) {
   const requestLock = async () => {
     try {
@@ -434,11 +427,9 @@ syncNavUi(false);
     setPill(els.statusBle, "BLE: 不支援", "bad");
   } else {
     els.bleMsg.textContent =
-      "請按「連線藍牙」取得 IP（不記在本機）；填入後自動 WS。關掉頁面／斷 WS 後 ESP 會再開 BLE。";
+      "請按「連線藍牙」取得 IP（不記在本機）；若無 IP 請手動輸入 WiFi 後送出。關掉頁面／斷 WS 後 ESP 會再開 BLE。";
   }
 }
-
-prefillsWifiFromStorage();
 
 document.body.addEventListener(
   "touchmove",

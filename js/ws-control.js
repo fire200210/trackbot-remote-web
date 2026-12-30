@@ -51,6 +51,10 @@ export class WsControl {
     this.reconnectMax = 5;
     this._lastIp = "";
     this._userClosed = false;
+    /** True after this session IP has opened at least once. */
+    this._hadOpen = false;
+    /** True after the current handshake reaches OPEN. */
+    this._attemptOpened = false;
     this._reconnectAttempt = 0;
     this._reconnectTimer = null;
     this._cooldownUntil = 0;
@@ -89,7 +93,25 @@ export class WsControl {
    */
   connect(ip) {
     this._reconnectAttempt = 0;
+    this._hadOpen = false;
     return this._connect(ip);
+  }
+
+  /**
+   * Drop session-IP retries so BLE / WiFi provisioning can resume
+   * (reset, pairing, or handshake never reached the old host).
+   * @param {string} [message]
+   */
+  cancelSessionReconnect(message = "裝置已離開原 IP，請重新連藍牙") {
+    this._userClosed = true;
+    this._connectGen++;
+    this._cancelReconnect();
+    this._reconnectAttempt = 0;
+    this._lastIp = "";
+    this._hadOpen = false;
+    this._attemptOpened = false;
+    this.clearNavEnableLocal();
+    void this._closeSocketOnly(message);
   }
 
   /**
@@ -130,8 +152,7 @@ export class WsControl {
     try {
       ws = new WebSocket(url);
     } catch (err) {
-      this._emit(false, err instanceof Error ? err.message : String(err));
-      this._scheduleReconnect();
+      this._abandonUnreachableHost(err instanceof Error ? err.message : String(err));
       throw err;
     }
 
@@ -145,6 +166,7 @@ export class WsControl {
     }
 
     this.ws = ws;
+    this._attemptOpened = false;
     this._lastSent = { v: NaN, w: NaN };
     this._lastSendAt = 0;
     this._lastRxAt = 0;
@@ -160,8 +182,7 @@ export class WsControl {
       } catch {
         /* ignore */
       }
-      this._emit(false, "連線逾時（握手）");
-      this._scheduleReconnect();
+      this._abandonUnreachableHost("連線逾時（握手），請重新連藍牙或手動配網");
     }, this.openTimeoutMs);
 
     ws.addEventListener("open", () => {
@@ -179,6 +200,8 @@ export class WsControl {
       this._bufferHighSince = 0;
       this._degraded = false;
       this._reconnectAttempt = 0;
+      this._attemptOpened = true;
+      this._hadOpen = true;
       this._emit(true, `已連線 ${url}`);
       this._startLoop();
       this._sendFrame(true);
@@ -213,6 +236,10 @@ export class WsControl {
       if (this.ws === ws) {
         this.ws = null;
         this.clearNavEnableLocal();
+        if (!this._attemptOpened) {
+          this._abandonUnreachableHost("無法連上裝置，請重新連藍牙或手動配網");
+          return;
+        }
         this._emit(false, "已斷線");
         this._scheduleReconnect();
       }
@@ -351,6 +378,22 @@ export class WsControl {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
     }
+  }
+
+  /**
+   * Handshake never reached OPEN: old IP is gone or host is down.
+   * Stop retries and unlock provisioning UI.
+   * @param {string} message
+   */
+  _abandonUnreachableHost(message) {
+    this._cancelReconnect();
+    this._reconnectAttempt = 0;
+    this._lastIp = "";
+    this._hadOpen = false;
+    this._attemptOpened = false;
+    this._userClosed = true;
+    this.clearNavEnableLocal();
+    this._emit(false, message);
   }
 
   _scheduleReconnect() {

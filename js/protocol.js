@@ -12,8 +12,8 @@
 
 export const WS_PORT = 81;
 
-/** Provisional max linear speed (cm/s); tune after field test. */
-export const V_MAX_CM_S = 50;
+/** Web max |v| sent to ESP; raise after field test if speed is too low. */
+export const V_MAX_CM_S = 1;
 
 /** Provisional max yaw rate (rad/s); tune after field test. */
 export const OMEGA_MAX_RAD_S = 1.0;
@@ -24,16 +24,13 @@ export const OMEGA_MAX_RAD_S = 1.0;
  */
 export const STEER_GATE = 0;
 
-/** |Ry| below this → no forward/back direction. */
-export const DIR_DEADZONE = 0.15;
-
 export const BLE = Object.freeze({
   /** Prefer matching by name filter; service UUID is required for GATT. */
   deviceNamePrefix: "TrackBot",
   service: "0000fff0-0000-1000-8000-00805f9b34fb",
   /** Write: {"ssid":"...","password":"..."} */
   wifiConfig: "0000fff1-0000-1000-8000-00805f9b34fb",
-  /** Notify: {"state":"connecting|ok|fail","ip":"...","msg":"..."} */
+  /** Notify: {"state":"pairing|connecting|ok|fail","ip":"...","msg":"..."} */
   status: "0000fff2-0000-1000-8000-00805f9b34fb",
 });
 
@@ -60,7 +57,8 @@ export function parseStatusNotify(text) {
 
 /**
  * Joystick axes → body cmd_vel (STM32 open-loop contract).
- * Ly=t speed; Ry → forward/back sign only; ω ∝ Rx (spin-in-place when v=0).
+ * Ly=t speed limit; Ry → forward/back with proportional scaling (0 = stop);
+ * ω ∝ Rx (spin-in-place when v=0).
  * Rx=−fx (web right+ → doc left+).
  * @param {{ t: number, fx: number, fy: number }} axes
  * @returns {{ v: number, w: number }}
@@ -69,8 +67,7 @@ export function axesToCmdVel({ t, fx, fy }) {
   const Ly = clamp(t, 0, 1);
   const Ry = clamp(fy, -1, 1);
   const Rx = -clamp(fx, -1, 1);
-  const dir = Math.abs(Ry) < DIR_DEADZONE ? 0 : Ry > 0 ? 1 : -1;
-  const v = V_MAX_CM_S * Ly * dir;
+  const v = V_MAX_CM_S * Ly * Ry;
   const ax = Math.abs(Rx);
   const span = 1 - STEER_GATE;
   const w =

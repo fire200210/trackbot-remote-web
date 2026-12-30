@@ -86,27 +86,40 @@ export class BleProvisioner {
   }
 
   /**
-   * Poll STATUS Read until ok+ip (Notify also updates _lastStatus).
+   * Poll STATUS Read until ok+ip, or until pairing/fail (Notify also updates _lastStatus).
+   * After sending credentials, pass `{ stopOnPairing: false }` so a leftover pairing
+   * cache does not abort the join wait.
    * @param {number} timeoutMs
    * @param {number} intervalMs
+   * @param {{ stopOnPairing?: boolean }} [opts]
    * @returns {Promise<{ state: string, ip?: string, msg?: string } | null>}
    */
-  async waitForReadyIp(timeoutMs = 4000, intervalMs = 300) {
+  async waitForReadyIp(timeoutMs = 4000, intervalMs = 300, opts = {}) {
+    const stopOnPairing = opts.stopOnPairing !== false;
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (this._lastStatus?.state === "ok" && this._lastStatus.ip) {
-        return this._lastStatus;
+      const settled = this._settledStatus(stopOnPairing);
+      if (settled) {
+        return settled;
       }
       if (this.statusChar) {
         try {
           const value = await this.statusChar.readValue();
           const raw = textDecoder.decode(value);
           const status = parseStatusNotify(raw);
-          if (status.state === "ok" || status.state === "connecting" || status.state === "fail") {
+          if (
+            status.state === "ok" ||
+            status.state === "connecting" ||
+            status.state === "fail" ||
+            (stopOnPairing && status.state === "pairing")
+          ) {
             this._emitStatus(status);
+          } else if (status.state === "pairing") {
+            this._lastStatus = status;
           }
-          if (status.state === "ok" && status.ip) {
-            return status;
+          const afterRead = this._settledStatus(stopOnPairing);
+          if (afterRead) {
+            return afterRead;
           }
         } catch {
           /* keep polling */
@@ -114,8 +127,26 @@ export class BleProvisioner {
       }
       await new Promise((r) => setTimeout(r, intervalMs));
     }
-    if (this._lastStatus?.state === "ok" && this._lastStatus.ip) {
-      return this._lastStatus;
+    return this._settledStatus(stopOnPairing);
+  }
+
+  /**
+   * @param {boolean} stopOnPairing
+   * @returns {{ state: string, ip?: string, msg?: string } | null}
+   */
+  _settledStatus(stopOnPairing) {
+    const status = this._lastStatus;
+    if (!status) {
+      return null;
+    }
+    if (status.state === "ok" && status.ip) {
+      return status;
+    }
+    if (status.state === "fail") {
+      return status;
+    }
+    if (stopOnPairing && status.state === "pairing") {
+      return status;
     }
     return null;
   }
