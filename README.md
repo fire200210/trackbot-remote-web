@@ -41,11 +41,12 @@ npm.cmd run start:http
 
 1. 燒錄 ESP32，串口看到 `advertising as TrackBot-XXXX`
 2. **每次連控：** 按「連線藍牙」→ ESP 推送／可讀 IP → 網頁自動填入並連 WS（**IP 不寫入本機**）
-3. 首次配網：先填 SSID/密碼再連藍牙（有帳密會自動送出）→ 等 IP → 自動 WS  
-4. ESP 已在 `Ready`（待機 BLE+WiFi）：連藍牙後數秒內取得 IP，直接自動 WS  
+3. 首次配網／長按重置後：連藍牙若讀到 `pairing` 或沒有 IP，**自行輸入** SSID/密碼，再按「送出 WiFi 密碼」→ 等 IP → 自動 WS  
+4. ESP 已在 `Ready`（待機 BLE+WiFi）：連藍牙後數秒內取得 IP，直接自動 WS（過程不送密碼）  
 5. 關掉網頁／斷 WS → ESP `target_linked=0` → **BLE 再廣播**
+6. 長按重置後舊 IP 會失效；網頁握手失敗即停止重連，請重新連藍牙並手動送出 WiFi
 
-WiFi 帳密可選存在瀏覽器 `localStorage`（僅方便重送配網）；**ESP IP 一律經藍牙取得，不持久化。**
+**WiFi 帳密不寫入 localStorage**，每次配網需重新輸入；**ESP IP 一律經藍牙取得，不持久化。**
 
 電腦僅測 UI：`http://localhost:5500`（localhost 對 BLE 也算安全來源，但手機連不到 localhost）。
 
@@ -53,10 +54,10 @@ WiFi 帳密可選存在瀏覽器 `localStorage`（僅方便重送配網）；**E
 
 | 控制 | 行為 |
 |------|------|
-| 左搖桿（方向） | 雙軸；中心為 0；鬆手回中；上為前進；左右控制自轉 `ω`（可 `v=0` 原地轉） |
+| 左搖桿（方向） | 雙軸；中心為 0；鬆手回中停車；上為前進、下為後退，推動幅度等比例調速；左右控制自轉 `ω`（可 `v=0` 原地轉） |
 | 右搖桿（速度） | 僅垂直；最下 = 停止 `t=0`；最上 = `t=1`；鬆手保持 |
-| 連線藍牙 | 連上 `TrackBot-*` 後：若裝置已 Ready 則自動收 IP；否則自動送出已填／已存的 WiFi |
-| 送出 WiFi 密碼 | 手動補送；成功後會記住帳密 |
+| 連線藍牙 | 連上 `TrackBot-*` 後：若裝置已 Ready 則自動收 IP；否則提示手動輸入 WiFi，不會自動送出 |
+| 送出 WiFi 密碼 | 唯一送出路徑；需先連藍牙，並自行輸入 SSID/密碼 |
 | 手動連線 | 開發後備：手動填 `ws://IP:81/`（正常流程請用藍牙取 IP） |
 
 ## 協議契約（與 ESP32 對齊）
@@ -81,12 +82,13 @@ WiFi 帳密可選存在瀏覽器 `localStorage`（僅方便重送配網）；**E
 **Notify 內容：**
 
 ```json
+{"state":"pairing","msg":"need wifi"}
 {"state":"connecting","msg":"joining"}
 {"state":"ok","ip":"192.168.1.50","msg":"ready"}
 {"state":"fail","msg":"auth error"}
 ```
 
-`state=ok` 且帶 `ip` 時，網頁會自動連 WebSocket。
+`state=ok` 且帶 `ip` 時，網頁會自動連 WebSocket。`state=pairing` 時網頁會清掉舊 IP，並等待手動送出 WiFi。
 
 ### WebSocket
 
@@ -94,7 +96,7 @@ WiFi 帳密可選存在瀏覽器 `localStorage`（僅方便重送配網）；**E
 - 搖桿 `kick()` 直送動作幀；**Web Worker** 約每 **200ms** 觸發 heartbeat（對抗 Android Chrome 主線程 timer 限流；失敗時退回主線程 `setInterval`）
 - **雙向存活**：ESP 對控制幀回 ack，並約每 500ms 週期 pong（皆限速 ~200ms）`{"a":1,"seq":N}`
 - **網頁分級逾時**：約 **2s** 無 ack → UI「連線不穩」（不斷線）；約 **10s** → 關閉 socket；`bufferedAmount` 持續過高 ≥5s →「傳送壅塞」
-- **Session 自動重連**：硬斷後用本次記憶體中的 IP 自動重連（backoff，最多 5 次），**不必重走藍牙**；按「斷開」／`pagehide` 不重連（IP 仍不寫 localStorage）
+- **Session 自動重連**：socket 曾經 OPEN 後硬斷，用本次記憶體中的 IP 自動重連（backoff，最多 5 次）；握手失敗／逾時（舊 IP 已失效）則立刻停止重連並解開配網按鈕。按「斷開」／`pagehide` 不重連（IP 仍不寫 localStorage）
 - ESP 雙層逾時：約 **1s** 無幀 → 馬達歸零（不斷線）；約 **15s** 無幀 → force unlink（先嘗試送 WS CLOSE）+ 重開 BLE
 - 分頁 `hidden`：不斷 WS，只強制送零軸（避免 Android 通知列誤斷）；`pagehide`／`beforeunload` 才主動斷 WS
 
@@ -110,7 +112,7 @@ WiFi 帳密可選存在瀏覽器 `localStorage`（僅方便重送配網）；**E
 | `w` | 角速度 rad/s（ω；正＝左轉） |
 | `seq` | 遞增序號 |
 
-合成（暫定 `V_MAX_CM_S=50`、`OMEGA_MAX_RAD_S=1.0`、`STEER_GATE=0`）：右油門 \(t\) 為速度大小；左搖桿 \(R_y\) 只取進退符號、\(R_x=-fx\)；\(\omega \propto R_x\)（由中心線性到滿舵，搖桿死區濾抖動）。\(v=v_{\max} t \cdot \mathrm{dir}(R_y)\)；可 \(v=0,\,\omega\neq0\) 原地自轉。ESP 組 14-byte UART 幀轉 STM32（`main/uart/`，GPIO10 TX / GPIO9 RX）。
+合成（暫定 `V_MAX_CM_S=1`、`OMEGA_MAX_RAD_S=1.0`、`STEER_GATE=0`；網頁送出 `v` 範圍 `-1.00～1.00`，速度不夠再上調上限）：右油門 \(t\) 為速度大小（同時縮放 \(v\) 與 \(\omega\)）；左搖桿 \(R_y\)（`-1～1`）決定進退並等比例調速，回中即停車；\(R_x=-fx\)；\(\omega \propto t \cdot R_x\)（由中心線性到滿舵，搖桿死區濾抖動）。\(v=v_{\max} \cdot t \cdot R_y\)；可 \(v=0,\,\omega\neq0\) 原地自轉（需油門 \(t>0\)）。ESP 組 14-byte UART 幀轉 STM32（`main/uart/`，GPIO10 TX / GPIO9 RX）。
 
 ESP → 手機（ack／週期 pong）：
 
@@ -160,7 +162,7 @@ main/
 - **單控端**：ESP `WS_MAX_CLIENTS=1`，新握手踢舊連線；網頁 WS 已連時禁用藍牙／再連 WS；重連先等舊 close
 - **雙層逾時**：約 1s 無幀 → `control_apply(0,0,…)` 停車（UART 送零速）；約 15s 無幀 → force unlink（可先送 CLOSE）+ BLE on
 - **Ack／pong**：控制幀回 ack；watchdog 週期 pong（皆 ~200ms 限速）；網頁 soft 2s 不穩／hard 10s 斷線後可用 session IP 自動重連
-- 長按 **GPIO42（接 GND）≥3 秒**：清 WiFi、回配網（不變）
+- 長按 **GPIO42（接 GND）≥3 秒**：清 WiFi、STATUS 改回 `pairing`、回配網；網頁需重新連藍牙並手動送出 WiFi
 
 除錯串口應見：`client up … count=1`、`kicking old WS`（第二台／重連搶控）、`client down … count=0`、`cmd timeout: motors zeroed`（短暫無幀）、`target unlinked -> BLE on`。
 
